@@ -53,20 +53,25 @@ type liveEncoder struct {
 	ctx      context.Context
 	path     string
 	timeouts liveEncoderTimeouts
+	// accelerated returns true if hardware codecs are wanted
+	accelerated func() bool
 
 	mutex sync.Mutex
 	// encoder is the last complete discovery. It is never changed, only replaced.
 	encoder *FFMpeg
+	// tested is true if the hardware codecs of encoder are known
+	tested bool
 	// pending is closed when the running discovery ends. nil if none is running.
 	pending chan struct{}
 	ended   time.Time
 }
 
-func newLiveEncoder(ctx context.Context, path string, timeouts liveEncoderTimeouts) *liveEncoder {
+func newLiveEncoder(ctx context.Context, path string, accelerated func() bool, timeouts liveEncoderTimeouts) *liveEncoder {
 	ret := &liveEncoder{
-		ctx:      ctx,
-		path:     path,
-		timeouts: timeouts,
+		ctx:         ctx,
+		path:        path,
+		timeouts:    timeouts,
+		accelerated: accelerated,
 	}
 
 	ret.mutex.Lock()
@@ -76,11 +81,19 @@ func newLiveEncoder(ctx context.Context, path string, timeouts liveEncoderTimeou
 	return ret
 }
 
+// current returns the known encoder, or nil if it is not usable.
+// assume lock is held
+func (l *liveEncoder) current(usable func(encoder *FFMpeg) bool) *FFMpeg {
+	if l.encoder == nil || (!l.tested && l.accelerated()) || !usable(l.encoder) {
+		return nil
+	}
+	return l.encoder
+}
+
 // get returns the encoder if it is usable, waiting for a discovery if needed.
 func (l *liveEncoder) get(ctx context.Context, usable func(encoder *FFMpeg) bool) (*FFMpeg, error) {
 	l.mutex.Lock()
-	encoder := l.encoder
-	if encoder != nil && usable(encoder) {
+	if encoder := l.current(usable); encoder != nil {
 		l.mutex.Unlock()
 		return encoder, nil
 	}
@@ -102,13 +115,11 @@ func (l *liveEncoder) get(ctx context.Context, usable func(encoder *FFMpeg) bool
 	}
 
 	l.mutex.Lock()
-	encoder = l.encoder
-	l.mutex.Unlock()
-
-	if encoder == nil || !usable(encoder) {
-		return nil, errLiveEncoderUnavailable
+	defer l.mutex.Unlock()
+	if encoder := l.current(usable); encoder != nil {
+		return encoder, nil
 	}
-	return encoder, nil
+	return nil, errLiveEncoderUnavailable
 }
 
 // assume lock is held
@@ -117,7 +128,9 @@ func (l *liveEncoder) startDiscovery() chan struct{} {
 	l.pending = pending
 
 	go func() {
-		encoder, err := l.discover()
+		// testing hardware codecs takes a while on a remote encoder
+		test := l.accelerated()
+		encoder, err := l.discover(test)
 		if err != nil && l.ctx.Err() == nil {
 			logger.Warnf("[transcode] live encoder %s is not available: %v", l.path, err)
 		}
@@ -126,6 +139,7 @@ func (l *liveEncoder) startDiscovery() chan struct{} {
 		defer l.mutex.Unlock()
 		if err == nil {
 			l.encoder = encoder
+			l.tested = test
 		}
 		l.pending = nil
 		l.ended = time.Now()
@@ -135,7 +149,7 @@ func (l *liveEncoder) startDiscovery() chan struct{} {
 	return pending
 }
 
-func (l *liveEncoder) discover() (*FFMpeg, error) {
+func (l *liveEncoder) discover(testHardware bool) (*FFMpeg, error) {
 	ctx, cancel := context.WithTimeout(l.ctx, l.timeouts.discovery)
 	defer cancel()
 
@@ -148,7 +162,9 @@ func (l *liveEncoder) discover() (*FFMpeg, error) {
 		return nil, fmt.Errorf("getting version: %w", err)
 	}
 
-	encoder.initHWSupport(ctx)
+	if testHardware {
+		encoder.initHWSupport(ctx)
+	}
 	// codecs that were not tested in time are unknown, not unsupported
 	if err := ctx.Err(); err != nil {
 		return nil, fmt.Errorf("testing hardware codecs: %w", err)

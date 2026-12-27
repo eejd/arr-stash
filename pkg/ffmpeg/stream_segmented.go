@@ -275,8 +275,20 @@ type transcodeProcess struct {
 	progress    bool
 	outputDir   string
 	segmentType *SegmentType
-	segment     int
+	// first is the segment that the process started at
+	first int
+	// segment is the last one that the process has written
+	segment int
 }
+
+// shutdownWaitTime is how long to wait for killed processes when shutting down.
+const shutdownWaitTime = 10 * time.Second
+
+// The details of these are only logged, because they contain paths and commands.
+var (
+	errTranscodeFailed     = errors.New("transcode failed")
+	errSegmentNotGenerated = errors.New("transcode ended without the requested segment")
+)
 
 type waitingSegment struct {
 	segmentType *SegmentType
@@ -737,11 +749,6 @@ func (sm *StreamManager) ServeSegment(w http.ResponseWriter, r *http.Request, op
 // startTranscode reserves the stream for a new transcode process and starts it
 // in the background. Assume lock is held.
 func (sm *StreamManager) startTranscode(stream *runningStream, segment int) {
-	// generate segment 0 if init segment requested
-	if segment == -1 {
-		segment = 0
-	}
-
 	logger.Debugf("[transcode] starting transcode for %s at segment #%d", stream.dir, segment)
 
 	ctx, cancel := context.WithCancel(sm.context)
@@ -749,6 +756,7 @@ func (sm *StreamManager) startTranscode(stream *runningStream, segment int) {
 		cancel:      cancel,
 		outputDir:   stream.outputDir,
 		segmentType: stream.streamType.SegmentType,
+		first:       segment,
 		segment:     segment,
 	}
 	stream.tp = tp
@@ -839,25 +847,40 @@ func (sm *StreamManager) finishTranscode(stream *runningStream, tp *transcodePro
 	stream.tp = nil
 
 	// waiting segments are picked up by the next process if this one was stopped on purpose
-	if err == nil || tp.cancelled {
+	if tp.cancelled {
 		return
 	}
 
-	if !errors.Is(err, context.Canceled) {
+	success := err == nil
+	stopped := errors.Is(err, context.Canceled)
+	if !success && !stopped {
 		logger.Errorf("[transcode] %v", err)
-		if sm.live != nil {
-			err = errLiveEncoderUnavailable
-		}
+	}
+	switch {
+	case stopped:
+	case sm.live != nil:
+		err = errLiveEncoderUnavailable
+	case success:
+		err = errSegmentNotGenerated
+	default:
+		err = errTranscodeFailed
 	}
 
+	waiting := stream.waitingSegments[:0]
 	for _, segment := range stream.waitingSegments {
-		if segmentExists(segment.path) {
+		idx := segment.startIndex()
+		switch {
+		case segmentExists(segment.path):
 			segment.available <- nil
-		} else {
+		case success && idx < tp.first, !success && !stopped && tp.progress && idx != tp.first:
+			// a process that starts at this segment may still generate it
+			waiting = append(waiting, segment)
+		default:
+			logger.Debugf("[transcode] segment file %s was not generated", segment.file)
 			segment.available <- err
 		}
 	}
-	stream.waitingSegments = stream.waitingSegments[:0]
+	stream.waitingSegments = waiting
 }
 
 // assume lock is held
@@ -911,7 +934,7 @@ func (sm *StreamManager) checkTranscode(stream *runningStream, now time.Time) {
 // assume lock is held
 func (sm *StreamManager) checkAvailable(stream *runningStream, s *waitingSegment, now time.Time) bool {
 	if segmentExists(s.path) {
-		if s.idx == -1 && stream.tp != nil {
+		if s.idx == -1 && stream.tp != nil && stream.tp.started && stream.tp.first == 0 {
 			// init segments are not covered by checkSegments
 			stream.tp.progress = true
 		}
@@ -922,6 +945,8 @@ func (sm *StreamManager) checkAvailable(stream *runningStream, s *waitingSegment
 		logger.Errorf("[transcode] %v", err)
 		if sm.live != nil {
 			err = errLiveEncoderUnavailable
+			// the process may be stuck for good, so don't let the next request wait for it
+			sm.stopTranscode(stream)
 		}
 		s.available <- err
 		return true
@@ -929,10 +954,16 @@ func (sm *StreamManager) checkAvailable(stream *runningStream, s *waitingSegment
 	return false
 }
 
+// startIndex returns the segment that a transcode has to start at to generate this one.
+// The init segment is generated along with segment 0.
+func (s *waitingSegment) startIndex() int {
+	return max(s.idx, 0)
+}
+
 // ensureTranscode will start a new transcode process if the transcode
 // is more than maxSegmentGap behind the requested segment
 func (sm *StreamManager) ensureTranscode(stream *runningStream, segment *waitingSegment) bool {
-	segmentIdx := segment.idx
+	segmentIdx := segment.startIndex()
 	tp := stream.tp
 	if tp == nil {
 		sm.startTranscode(stream, segmentIdx)
@@ -1006,9 +1037,29 @@ func (sm *StreamManager) stopAndRemoveAll() {
 
 	sm.streamsMutex.Unlock()
 
-	sm.transcodes.Wait()
+	finished := make(chan struct{})
+	go func() {
+		sm.transcodes.Wait()
+		if sm.live != nil {
+			sm.live.wait()
+		}
+		close(finished)
+	}()
 
+	timeout := time.NewTimer(shutdownWaitTime)
+	defer timeout.Stop()
+	select {
+	case <-finished:
+	case <-timeout.C:
+		logger.Warn("[transcode] some transcode processes could not be stopped")
+	}
+
+	sm.streamsMutex.Lock()
+	defer sm.streamsMutex.Unlock()
 	for _, stream := range streams {
-		sm.removeTranscodeFiles(stream)
+		// don't remove files that are still being written
+		if stream.tp == nil {
+			sm.removeTranscodeFiles(stream)
+		}
 	}
 }

@@ -74,7 +74,7 @@ func newStreamManager(cacheDir string, encoder *FFMpeg, ffprobe *FFProbe, config
 	}
 
 	if path := config.GetLiveTranscodeFFMpegPath(); path != "" {
-		ret.live = newLiveEncoder(ctx, path, liveTimeouts)
+		ret.live = newLiveEncoder(ctx, path, config.GetTranscodeHardwareAcceleration, liveTimeouts)
 	}
 
 	go func() {
@@ -95,9 +95,6 @@ func newStreamManager(cacheDir string, encoder *FFMpeg, ffprobe *FFProbe, config
 func (sm *StreamManager) Shutdown() {
 	sm.cancelFunc()
 	sm.stopAndRemoveAll()
-	if sm.live != nil {
-		sm.live.wait()
-	}
 }
 
 type StreamRequestContext struct {

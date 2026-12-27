@@ -25,29 +25,39 @@ import (
 //   - broken: every call fails, naming a secret
 //   - nohw: hardware codecs are not supported
 //   - fullhw: full hardware transcodes are supported
-//   - hold-version, hold-trial, hold-live: calls of that kind block while it exists
-//   - bad-exit, silent: how a live transcode ends
+//   - hold-version, hold-codec, hold-trial, hold-live, hold-tail: calls block there while it exists
+//   - slow-trial, slow-live: calls take a while
+//   - bad-exit, silent, big: how a live transcode ends, and how much it writes
 const fakeFFMpeg = `#!/bin/sh
 dir=${0%/*}
 echo "$*" >> "$dir/calls"
 hold() { while [ -e "$dir/hold-$1" ]; do echo $$ > "$dir/held-$1"; sleep 0.01; done; }
+slow() { [ -e "$dir/slow-$1" ] && sleep 1; }
 [ -e "$dir/broken" ] && { hold broken; echo "secret-token in /private/path" >&2; exit 1; }
 case "$*" in
 -version) hold version; echo "ffmpeg version 8.0"; exit 0;;
-*lavfi*) [ -e "$dir/nohw" ] && exit 1; case "$*" in *videotoolbox*) exit 0;; esac; exit 1;;
-*"-f null -") hold trial; [ -e "$dir/fullhw" ] && exit 0; exit 1;;
+*lavfi*) hold codec; [ -e "$dir/nohw" ] && exit 1; case "$*" in *videotoolbox*) exit 0;; esac; exit 1;;
+*"-f null -") hold trial; slow trial; [ -e "$dir/fullhw" ] && exit 0; exit 1;;
 esac
-hold live
+hold live; slow live
 [ -e "$dir/silent" ] && exit 0
 for out; do :; done
 if [ "$out" = pipe: ]; then
-	printf first; head -c 100000 /dev/zero; printf last
+	size=100000; [ -e "$dir/big" ] && size=50000000
+	printf first; head -c $size /dev/zero; printf last
 	hold tail
 	exit 0
 fi
-start=0; prev=
-for arg; do [ "$prev" = -start_number ] && start=$arg; prev=$arg; done
-for i in 0 1 2; do echo "segment $((start+i))" > "${out%/*}/.$((start+i)).ts"; done
+start=0; prev=; ext=.ts
+for arg; do
+	case $prev in
+	-start_number) start=$arg;;
+	-chunk_start_index) start=$arg; ext=_v.webm;;
+	-header) echo init > "$arg";;
+	esac
+	prev=$arg
+done
+for i in 0 1 2; do echo "segment $((start+i))" > "${out%/*}/.$((start+i))$ext"; done
 hold tail
 [ -e "$dir/bad-exit" ] && { echo "secret-token in /private/path" >&2; exit 1; }
 exit 0
@@ -341,13 +351,124 @@ func TestLiveEncoderDiscoveryRetries(t *testing.T) {
 }
 
 func TestLiveEncoderIncompleteDiscoveryIsNotUsed(t *testing.T) {
-	live := newFakeEncoder(t, "hold-version")
+	for _, hold := range []string{"version", "codec"} {
+		t.Run(hold, func(t *testing.T) {
+			live := newFakeEncoder(t, "hold-"+hold)
+			timeouts := testTimeouts
+			timeouts.discovery = time.Second
+			s := newTestStreams(t, live, testStreamConfig{live: live.path}, timeouts)
+			start := time.Now()
+			assertUnavailable(t, s.transcode(t.Context(), StreamTypeMKV))
+			if elapsed := time.Since(start); elapsed > timeouts.startup/2 {
+				t.Errorf("the discovery was not limited, it took %s", elapsed)
+			}
+			if s.live.encoder != nil {
+				t.Error("published an incomplete discovery")
+			}
+		})
+	}
+}
+
+func TestLiveEncoderWithoutAccelerationSkipsHardware(t *testing.T) {
+	live := newFakeEncoder(t, "hold-codec")
+	s := newTestStreams(t, live, testStreamConfig{live: live.path, software: true}, testTimeouts)
+	assertBody(t, s.segment("a", "0"), "segment 0\n")
+	if calls := live.calls("null"); len(calls) != 0 {
+		t.Errorf("tested hardware: %q", calls)
+	}
+}
+
+func TestLiveEncoderTrial(t *testing.T) {
+	live := newFakeEncoder(t, "hold-trial")
 	timeouts := testTimeouts
-	timeouts.discovery = 50 * time.Millisecond
-	s := newTestStreams(t, live, testStreamConfig{live: live.path, software: true}, timeouts)
+	timeouts.trial = 100 * time.Millisecond
+	s := newTestStreams(t, live, testStreamConfig{live: live.path}, timeouts)
+
+	// an unfinished trial says nothing about the file
+	assertUnavailable(t, s.segment("a", "0"))
 	assertUnavailable(t, s.transcode(t.Context(), StreamTypeMP4))
-	if s.live.encoder != nil {
-		t.Error("published an incomplete discovery")
+	if calls := live.calls("-f hls"); len(calls) != 0 {
+		t.Errorf("transcoded after an unfinished trial: %q", calls)
+	}
+
+	// copy and software transcodes don't need one
+	for _, format := range []StreamFormat{StreamTypeMKV, StreamTypeWEBM} {
+		if w := s.transcode(t.Context(), format); w.Code != http.StatusOK {
+			t.Errorf("%s: %d", format.MimeType, w.Code)
+		}
+	}
+}
+
+func TestStreamDASHInitDuringSlowStart(t *testing.T) {
+	live := newFakeEncoder(t, "slow-live")
+	s := newTestStreams(t, live, testStreamConfig{live: live.path}, testTimeouts)
+	assertBody(t, s.request(t.Context(), StreamTypeDASHVideo, "a", "init"), "init\n")
+	assertBody(t, s.request(t.Context(), StreamTypeDASHVideo, "a", "0"), "segment 0\n")
+	if calls := live.calls("webm_chunk"); len(calls) != 1 {
+		t.Errorf("started %d processes", len(calls))
+	}
+
+	local := newFakeEncoder(t, "slow-trial")
+	s = newTestStreams(t, local, testStreamConfig{}, testTimeouts)
+	assertBody(t, s.request(t.Context(), StreamTypeDASHVideo, "a", "init"), "init\n")
+	if calls := local.calls("webm_chunk"); len(calls) != 1 {
+		t.Errorf("the regular encoder started %d processes", len(calls))
+	}
+}
+
+func TestStreamStuckProcessIsReplaced(t *testing.T) {
+	live := newFakeEncoder(t, "hold-tail")
+	s := newTestStreams(t, live, testStreamConfig{live: live.path}, testTimeouts)
+	assertBody(t, s.segment("a", "1"), "segment 1\n")
+	stuck := live.held("tail")
+
+	request := goRequest(func() *httptest.ResponseRecorder { return s.segment("a", "4") })
+	eventually(t, "the request to wait", func() bool {
+		s.monitorStreams(time.Now().Add(maxSegmentWait + time.Second))
+		return len(request) == 1
+	})
+	assertUnavailable(t, <-request)
+
+	assertBody(t, s.segment("a", "4"), "segment 4\n")
+	if !isGone(stuck) {
+		t.Error("the stuck process still runs")
+	}
+}
+
+func TestStreamEndWithoutSegment(t *testing.T) {
+	// a process that dies halfway is replaced for the segments that it did not get to
+	local := newFakeEncoder(t, "hold-tail", "bad-exit")
+	s := newTestStreams(t, local, testStreamConfig{}, testTimeouts)
+	assertBody(t, s.segment("a", "0"), "segment 0\n")
+	local.held("tail")
+	next := goRequest(func() *httptest.ResponseRecorder { return s.segment("a", "4") })
+	eventually(t, "the request to wait", func() bool {
+		s.streamsMutex.Lock()
+		defer s.streamsMutex.Unlock()
+		return len(s.runningStreams["a_hls_480"].waitingSegments) == 1
+	})
+	local.clear("hold-tail")
+	assertBody(t, <-next, "segment 4\n")
+
+	// but one that ends without the segment that it was started for is not
+	local.set("silent")
+	w := s.segment("b", "0")
+	if w.Code != http.StatusInternalServerError || strings.Contains(w.Body.String(), "/") {
+		t.Errorf("got %d %q", w.Code, w.Body)
+	}
+	if calls := local.calls("b_hls_480"); len(calls) != 1 {
+		t.Errorf("started %d processes", len(calls))
+	}
+}
+
+func TestStreamLastSegment(t *testing.T) {
+	live := newFakeEncoder(t)
+	s := newTestStreams(t, live, testStreamConfig{live: live.path}, testTimeouts)
+	s.video.Duration = 6
+	assertBody(t, s.segment("a", "0"), "segment 0\n")
+	assertBody(t, s.segment("a", "2"), "segment 2\n")
+	if calls := live.calls("-f hls"); len(calls) != 1 {
+		t.Errorf("the last segment was generated again: %q", calls)
 	}
 }
 
@@ -485,27 +606,39 @@ func TestStreamExpiryWaitsForProcess(t *testing.T) {
 }
 
 func TestStreamShutdownDuringStart(t *testing.T) {
-	for _, hold := range []string{"version", "trial", "live", "tail"} {
+	for _, hold := range []string{"version", "codec", "trial", "live", "tail"} {
 		t.Run(hold, func(t *testing.T) {
 			live := newFakeEncoder(t, "hold-"+hold)
 			s := newTestStreams(t, live, testStreamConfig{live: live.path}, testTimeouts)
 			segment := goRequest(func() *httptest.ResponseRecorder { return s.segment("a", "2") })
-			mp4 := goRequest(func() *httptest.ResponseRecorder { return s.transcode(t.Context(), StreamTypeMP4) })
 			pid := live.held(hold)
 
 			s.Shutdown()
-			if w := <-segment; w.Code != http.StatusServiceUnavailable {
-				t.Errorf("segment: %d", w.Code)
+			if !isGone(pid) {
+				t.Error("Shutdown did not wait for the process")
 			}
-			<-mp4
-			eventually(t, "the process to stop", func() bool { return isGone(pid) })
 			if entries, _ := os.ReadDir(s.cacheDir); len(entries) != 0 {
 				t.Errorf("left %v", entries)
+			}
+			if w := <-segment; w.Code != http.StatusServiceUnavailable {
+				t.Errorf("segment: %d", w.Code)
 			}
 			if w := s.segment("a", "0"); w.Code != http.StatusServiceUnavailable {
 				t.Errorf("after shutdown: %d", w.Code)
 			}
 		})
+	}
+}
+
+func TestTranscodeStopsWithManager(t *testing.T) {
+	live := newFakeEncoder(t, "hold-tail")
+	s := newTestStreams(t, live, testStreamConfig{live: live.path}, testTimeouts)
+	request := goRequest(func() *httptest.ResponseRecorder { return s.transcode(t.Context(), StreamTypeMP4) })
+	pid := live.held("tail")
+	s.Shutdown()
+	<-request
+	if !isGone(pid) {
+		t.Error("the process still runs")
 	}
 }
 
@@ -551,7 +684,36 @@ func TestTranscodeStartupTimeout(t *testing.T) {
 	}
 }
 
-// Deleting a file has to stop its viewers, including one that doesn't read.
+// A viewer that doesn't read must not keep a deleted file open.
+func TestTranscodeReadLockCancelStalledViewer(t *testing.T) {
+	live := newFakeEncoder(t, "big")
+	s := newTestStreams(t, live, testStreamConfig{live: live.path}, testTimeouts)
+	returned := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer close(returned)
+		s.ServeTranscode(w, r, TranscodeOptions{StreamType: StreamTypeMP4, VideoFile: s.video})
+	}))
+	defer server.Close()
+
+	response, err := http.Get(server.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer response.Body.Close()
+
+	start := time.Now()
+	s.locks.Cancel(s.video.Path)
+	if elapsed := time.Since(start); elapsed > 4*time.Second {
+		t.Errorf("Cancel took %s", elapsed)
+	}
+	select {
+	case <-returned:
+	case <-time.After(5 * time.Second):
+		t.Error("the request is still running")
+	}
+}
+
+// A viewer that reads gets everything up to the moment of deletion.
 func TestTranscodeReadLockCancel(t *testing.T) {
 	live := newFakeEncoder(t, "hold-tail")
 	s := newTestStreams(t, live, testStreamConfig{live: live.path}, testTimeouts)

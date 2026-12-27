@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sync"
 	"time"
 
 	"github.com/remeh/sizedwaitgroup"
@@ -42,9 +43,13 @@ type Manager struct {
 
 	Paths *paths.Paths
 
-	FFMpeg        *ffmpeg.FFMpeg
-	FFProbe       *ffmpeg.FFProbe
-	StreamManager *ffmpeg.StreamManager
+	FFMpeg  *ffmpeg.FFMpeg
+	FFProbe *ffmpeg.FFProbe
+
+	streamManager *ffmpeg.StreamManager
+	// streamManagerMutex is held while the stream manager is replaced, because
+	// the old and the new one may use the same cache directory.
+	streamManagerMutex sync.RWMutex
 
 	JobManager      *job.Manager
 	ReadLockManager *fsutil.ReadLockManager
@@ -132,18 +137,34 @@ func (s *Manager) RefreshScraperCache() {
 	s.ScraperCache.ReloadScrapers()
 }
 
+// GetStreamManager returns the current stream manager. It is nil after shutdown.
+func (s *Manager) GetStreamManager() *ffmpeg.StreamManager {
+	s.streamManagerMutex.RLock()
+	defer s.streamManagerMutex.RUnlock()
+
+	return s.streamManager
+}
+
 // RefreshStreamManager refreshes the stream manager.
 // Call this when the cache directory changes.
 func (s *Manager) RefreshStreamManager() {
+	s.streamManagerMutex.Lock()
+	defer s.streamManagerMutex.Unlock()
+
 	// shutdown existing manager if needed
-	if s.StreamManager != nil {
-		s.StreamManager.Shutdown()
-		s.StreamManager = nil
-	}
+	s.shutdownStreamManager()
 
 	cfg := s.Config
 	cacheDir := cfg.GetCachePath()
-	s.StreamManager = ffmpeg.NewStreamManager(cacheDir, s.FFMpeg, s.FFProbe, cfg, s.ReadLockManager)
+	s.streamManager = ffmpeg.NewStreamManager(cacheDir, s.FFMpeg, s.FFProbe, cfg, s.ReadLockManager)
+}
+
+// assume lock is held
+func (s *Manager) shutdownStreamManager() {
+	if s.streamManager != nil {
+		s.streamManager.Shutdown()
+		s.streamManager = nil
+	}
 }
 
 // RefreshDLNA starts/stops the DLNA service as needed.
@@ -399,10 +420,9 @@ func (s *Manager) GetSystemStatus() *SystemStatus {
 func (s *Manager) Shutdown() {
 	// TODO: Each part of the manager needs to gracefully stop at some point
 
-	if s.StreamManager != nil {
-		s.StreamManager.Shutdown()
-		s.StreamManager = nil
-	}
+	s.streamManagerMutex.Lock()
+	s.shutdownStreamManager()
+	s.streamManagerMutex.Unlock()
 
 	err := s.Database.Close()
 	if err != nil {

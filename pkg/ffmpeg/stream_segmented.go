@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"math"
 	"net/http"
 	"net/url"
@@ -263,11 +262,17 @@ type StreamOptions struct {
 	Segment    string
 }
 
+// transcodeProcess is a transcode from the decision to start it until its owner
+// goroutine has finished with the output directory. All fields are guarded by
+// StreamManager.streamsMutex.
 type transcodeProcess struct {
-	cmd         *exec.Cmd
-	context     context.Context
-	cancel      context.CancelFunc
-	cancelled   bool
+	cancel context.CancelFunc
+	// cancelled is set if the process was stopped on purpose
+	cancelled bool
+	// started is set when the process is running
+	started bool
+	// progress is set when the process has written something
+	progress    bool
 	outputDir   string
 	segmentType *SegmentType
 	segment     int
@@ -294,6 +299,10 @@ type runningStream struct {
 	tp              *transcodeProcess
 	lastAccessed    time.Time
 	lastSegment     int
+
+	// fullHW is the last successful trial with the live encoder.
+	// It is only used by the owner of tp.
+	fullHW *fullHWTrial
 }
 
 func (t StreamType) String() string {
@@ -308,16 +317,16 @@ func (t StreamType) FileDir(hash string, maxTranscodeSize int) string {
 	}
 }
 
-func HLSGetCodec(sm *StreamManager, name string) (codec VideoCodec) {
+func HLSGetCodec(sm *StreamManager, encoder *FFMpeg, name string) (codec VideoCodec) {
 	switch name {
 	case "hls":
 		codec = VideoCodecLibX264
-		if hwcodec := sm.encoder.hwCodecHLSCompatible(); hwcodec != nil && sm.config.GetTranscodeHardwareAcceleration() {
+		if hwcodec := encoder.hwCodecHLSCompatible(); hwcodec != nil && sm.config.GetTranscodeHardwareAcceleration() {
 			codec = *hwcodec
 		}
 	case "dash-v":
 		codec = VideoCodecVP9
-		if hwcodec := sm.encoder.hwCodecWEBMCompatible(); hwcodec != nil && sm.config.GetTranscodeHardwareAcceleration() {
+		if hwcodec := encoder.hwCodecWEBMCompatible(); hwcodec != nil && sm.config.GetTranscodeHardwareAcceleration() {
 			codec = *hwcodec
 		}
 	case "hls-copy":
@@ -327,17 +336,20 @@ func HLSGetCodec(sm *StreamManager, name string) (codec VideoCodec) {
 	return codec
 }
 
-func (s *runningStream) makeStreamArgs(sm *StreamManager, segment int) Args {
+func (s *runningStream) makeStreamArgs(ctx context.Context, sm *StreamManager, encoder *FFMpeg, segment int) (Args, error) {
 	extraInputArgs := sm.config.GetLiveTranscodeInputArgs()
 	extraOutputArgs := sm.config.GetLiveTranscodeOutputArgs()
 
 	args := Args{"-hide_banner"}
 	args = args.LogLevel(LogLevelError)
 
-	codec := HLSGetCodec(sm, s.streamType.Name)
+	codec := HLSGetCodec(sm, encoder, s.streamType.Name)
 
-	fullhw := sm.config.GetTranscodeHardwareAcceleration() && sm.encoder.hwCanFullHWTranscode(sm.context, codec, s.vf, s.maxTranscodeSize)
-	args = sm.encoder.hwDeviceInit(args, codec, fullhw)
+	fullhw, err := s.canFullHWTranscode(ctx, sm, encoder, codec)
+	if err != nil {
+		return nil, err
+	}
+	args = encoder.hwDeviceInit(args, codec, fullhw)
 	args = append(args, extraInputArgs...)
 
 	if segment > 0 {
@@ -348,19 +360,40 @@ func (s *runningStream) makeStreamArgs(sm *StreamManager, segment int) Args {
 
 	videoOnly := ProbeAudioCodec(s.vf.AudioCodec) == MissingUnsupported
 
-	videoFilter := sm.encoder.hwMaxResFilter(codec, s.vf, s.maxTranscodeSize, fullhw)
+	videoFilter := encoder.hwMaxResFilter(codec, s.vf, s.maxTranscodeSize, fullhw)
 
 	args = append(args, s.streamType.Args(codec, segment, videoFilter, videoOnly, s.outputDir)...)
 
 	args = append(args, extraOutputArgs...)
 
-	return args
+	return args, nil
+}
+
+// canFullHWTranscode is like the method of StreamManager, but doesn't repeat a
+// successful trial of an unchanged file with the live encoder on every seek.
+func (s *runningStream) canFullHWTranscode(ctx context.Context, sm *StreamManager, encoder *FFMpeg, codec VideoCodec) (bool, error) {
+	var trial *fullHWTrial
+	if sm.live != nil && sm.config.GetTranscodeHardwareAcceleration() {
+		if info, err := os.Stat(s.vf.Path); err == nil {
+			trial = &fullHWTrial{codec: codec, path: s.vf.Path, info: info, maxTranscodeSize: s.maxTranscodeSize}
+		}
+	}
+	if s.fullHW.matches(trial) {
+		return true, nil
+	}
+
+	s.fullHW = nil
+	ret, err := sm.canFullHWTranscode(ctx, encoder, codec, s.vf, s.maxTranscodeSize)
+	if ret {
+		s.fullHW = trial
+	}
+	return ret, err
 }
 
 // checkSegments renames temp segments that have been completely generated.
 // existing segments are not replaced - if a segment is generated
 // multiple times, then only the first one is kept.
-func (tp *transcodeProcess) checkSegments() {
+func (tp *transcodeProcess) checkSegments(finished bool, success bool) {
 	doSegment := func(filename string) {
 		if filename != "" {
 			oldPath := filepath.Join(tp.outputDir, filename)
@@ -373,7 +406,6 @@ func (tp *transcodeProcess) checkSegments() {
 		}
 	}
 
-	processState := tp.cmd.ProcessState
 	var lastFilename string
 	for i := tp.segment; ; i++ {
 		filename := fmt.Sprintf("."+tp.segmentType.Format, i)
@@ -383,8 +415,8 @@ func (tp *transcodeProcess) checkSegments() {
 		} else {
 			// if the transcode process has exited then
 			// we need to do something with the last segment
-			if processState != nil {
-				if processState.Success() {
+			if finished {
+				if success {
 					// if the process exited successfully then
 					// count the last segment as valid
 					doSegment(lastFilename)
@@ -399,6 +431,7 @@ func (tp *transcodeProcess) checkSegments() {
 
 		lastFilename = filename
 		tp.segment = i
+		tp.progress = true
 	}
 }
 
@@ -608,11 +641,17 @@ func (sm *StreamManager) serveWaitingSegment(w http.ResponseWriter, r *http.Requ
 	case <-r.Context().Done():
 		break
 	case err := <-segment.available:
-		if err == nil {
+		switch {
+		case err == nil:
 			logger.Tracef("[transcode] streaming segment file %s", segment.file)
 			w.Header().Set("Content-Type", segment.segmentType.MimeType)
 			utils.ServeStaticFile(w, r, segment.path)
-		} else if !errors.Is(err, context.Canceled) {
+		case errors.Is(err, context.Canceled):
+			// the file or the stream manager is about to be gone
+			http.Error(w, "live transcoding stopped", http.StatusServiceUnavailable)
+		case errors.Is(err, errLiveEncoderUnavailable):
+			http.Error(w, err.Error(), http.StatusServiceUnavailable)
+		default:
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 		}
 	}
@@ -653,6 +692,12 @@ func (sm *StreamManager) ServeSegment(w http.ResponseWriter, r *http.Request, op
 
 	sm.streamsMutex.Lock()
 
+	if sm.runningStreams == nil {
+		sm.streamsMutex.Unlock()
+		http.Error(w, "live transcoding stopped", http.StatusServiceUnavailable)
+		return
+	}
+
 	stream := sm.runningStreams[dir]
 	if stream == nil {
 		stream = &runningStream{
@@ -689,8 +734,9 @@ func (sm *StreamManager) ServeSegment(w http.ResponseWriter, r *http.Request, op
 	sm.serveWaitingSegment(w, r, waitingSegment)
 }
 
-// assume lock is held
-func (sm *StreamManager) startTranscode(stream *runningStream, segment int, done chan<- error) {
+// startTranscode reserves the stream for a new transcode process and starts it
+// in the background. Assume lock is held.
+func (sm *StreamManager) startTranscode(stream *runningStream, segment int) {
 	// generate segment 0 if init segment requested
 	if segment == -1 {
 		segment = 0
@@ -698,102 +744,128 @@ func (sm *StreamManager) startTranscode(stream *runningStream, segment int, done
 
 	logger.Debugf("[transcode] starting transcode for %s at segment #%d", stream.dir, segment)
 
-	if err := os.MkdirAll(stream.outputDir, os.ModePerm); err != nil {
-		logger.Errorf("[transcode] %v", err)
-		done <- err
-		return
-	}
-
-	lockCtx := sm.lockManager.ReadLock(sm.context, stream.vf.Path)
-
-	args := stream.makeStreamArgs(sm, segment)
-	cmd := sm.encoder.Command(lockCtx, args)
-
-	stderr, err := cmd.StderrPipe()
-	if err != nil {
-		logger.Errorf("[transcode] ffmpeg stderr not available: %v", err)
-	}
-
-	stdout, err := cmd.StdoutPipe()
-	if nil != err {
-		logger.Errorf("[transcode] ffmpeg stdout not available: %v", err)
-	}
-
-	logger.Tracef("[transcode] running %s", cmd)
-	if err := cmd.Start(); err != nil {
-		lockCtx.Cancel()
-		err = fmt.Errorf("error starting transcode process: %w", err)
-		logger.Errorf("[transcode] %v", err)
-		done <- err
-		return
-	}
-
+	ctx, cancel := context.WithCancel(sm.context)
 	tp := &transcodeProcess{
-		cmd:         cmd,
-		context:     lockCtx,
-		cancel:      lockCtx.Cancel,
+		cancel:      cancel,
 		outputDir:   stream.outputDir,
 		segmentType: stream.streamType.SegmentType,
 		segment:     segment,
 	}
 	stream.tp = tp
 
-	go func() {
-		errStr, _ := io.ReadAll(stderr)
-		outStr, _ := io.ReadAll(stdout)
+	sm.transcodes.Go(func() {
+		err := sm.runTranscode(ctx, stream, tp, segment)
+		sm.finishTranscode(stream, tp, err)
+	})
+}
 
-		errCmd := cmd.Wait()
+// runTranscode runs the transcode process of a stream until it exits.
+// It must not hold the lock while waiting for anything.
+func (sm *StreamManager) runTranscode(ctx context.Context, stream *runningStream, tp *transcodeProcess, segment int) error {
+	if err := os.MkdirAll(stream.outputDir, os.ModePerm); err != nil {
+		return err
+	}
 
-		var err error
+	lockCtx := sm.lockManager.ReadLock(ctx, stream.vf.Path)
+	defer lockCtx.Cancel()
 
-		// don't log error if cancelled
-		if !tp.cancelled {
-			e := string(errStr)
-			if e == "" {
-				e = string(outStr)
-			}
-			if e != "" {
-				err = errors.New(e)
-			} else {
-				err = errCmd
-			}
+	encoder, err := sm.selectEncoder(lockCtx, func(encoder *FFMpeg) VideoCodec {
+		return HLSGetCodec(sm, encoder, stream.streamType.Name)
+	})
+	if err != nil {
+		return err
+	}
 
-			if err != nil {
-				err = fmt.Errorf("ffmpeg error when running command <%s>: %w", strings.Join(cmd.Args, " "), err)
+	args, err := stream.makeStreamArgs(lockCtx, sm, encoder, segment)
+	if err != nil {
+		return err
+	}
 
-				var exitError *exec.ExitError
-				if !errors.As(err, &exitError) {
-					logger.Errorf("[transcode] %v", err)
-				}
-			}
-		}
+	cmd := encoder.Command(lockCtx, args)
+	cmd.WaitDelay = processWaitDelay
+	var stdout, stderr diagnostics
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
 
-		sm.streamsMutex.Lock()
+	logger.Tracef("[transcode] running %s", cmd)
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("error starting transcode process: %w", err)
+	}
 
-		// make sure that cancel is called to prevent memory leaks
-		tp.cancel()
+	sm.streamsMutex.Lock()
+	tp.started = true
+	sm.streamsMutex.Unlock()
 
+	err = cmd.Wait()
+	if errors.Is(err, exec.ErrWaitDelay) {
+		// the process itself was successful
+		err = nil
+	}
+	if err != nil && lockCtx.Err() != nil {
+		return lockCtx.Err()
+	}
+
+	messages := stderr.String()
+	if messages == "" {
+		messages = stdout.String()
+	}
+	if messages == "" {
+		return err
+	}
+
+	messageErr := fmt.Errorf("ffmpeg error when running command <%s>: %s", strings.Join(cmd.Args, " "), messages)
+	if err == nil {
+		// some errors in the file don't stop the transcode
+		logger.Errorf("[transcode] %v", messageErr)
+		return nil
+	}
+	return messageErr
+}
+
+// finishTranscode releases the stream after its transcode process has ended.
+// err is nil if the process was successful.
+func (sm *StreamManager) finishTranscode(stream *runningStream, tp *transcodeProcess, err error) {
+	sm.streamsMutex.Lock()
+	defer sm.streamsMutex.Unlock()
+
+	// make sure that cancel is called to prevent memory leaks
+	tp.cancel()
+
+	if tp.started {
 		// clear remaining segments after ffmpeg exit
-		tp.checkSegments()
+		tp.checkSegments(true, err == nil)
+	}
 
-		if stream.tp == tp {
-			stream.tp = nil
+	stream.tp = nil
+
+	// waiting segments are picked up by the next process if this one was stopped on purpose
+	if err == nil || tp.cancelled {
+		return
+	}
+
+	if !errors.Is(err, context.Canceled) {
+		logger.Errorf("[transcode] %v", err)
+		if sm.live != nil {
+			err = errLiveEncoderUnavailable
 		}
+	}
 
-		sm.streamsMutex.Unlock()
-
-		if err != nil {
-			done <- err
+	for _, segment := range stream.waitingSegments {
+		if segmentExists(segment.path) {
+			segment.available <- nil
+		} else {
+			segment.available <- err
 		}
-	}()
+	}
+	stream.waitingSegments = stream.waitingSegments[:0]
 }
 
 // assume lock is held
 func (sm *StreamManager) stopTranscode(stream *runningStream) {
 	tp := stream.tp
 	if tp != nil {
-		tp.cancel()
 		tp.cancelled = true
+		tp.cancel()
 	}
 }
 
@@ -802,7 +874,11 @@ func (sm *StreamManager) checkTranscode(stream *runningStream, now time.Time) {
 		// Stream expired. Cancel the transcode process and delete the files
 		logger.Debugf("[transcode] stream for %s not accessed recently. Cancelling transcode and removing files", stream.dir)
 
-		sm.stopTranscode(stream)
+		if stream.tp != nil {
+			// the files are deleted only after the old process exits
+			sm.stopTranscode(stream)
+			return
+		}
 		sm.removeTranscodeFiles(stream)
 
 		delete(sm.runningStreams, stream.dir)
@@ -810,6 +886,13 @@ func (sm *StreamManager) checkTranscode(stream *runningStream, now time.Time) {
 	}
 
 	if stream.tp != nil {
+		if sm.live != nil && !stream.tp.progress && len(stream.waitingSegments) == 0 {
+			// don't let the next request wait for an encoder that may be stuck
+			logger.Debugf("[transcode] stopping transcode for %s, nothing is waiting for it to start", stream.dir)
+			sm.stopTranscode(stream)
+			return
+		}
+
 		segmentType := stream.streamType.SegmentType
 		segment := stream.lastSegment
 		// if all segments up to maxSegmentBuffer exist, stop transcode
@@ -824,13 +907,22 @@ func (sm *StreamManager) checkTranscode(stream *runningStream, now time.Time) {
 	}
 }
 
-func (s *waitingSegment) checkAvailable(now time.Time) bool {
+// checkAvailable resolves the segment if it exists or has been waited for too long.
+// assume lock is held
+func (sm *StreamManager) checkAvailable(stream *runningStream, s *waitingSegment, now time.Time) bool {
 	if segmentExists(s.path) {
+		if s.idx == -1 && stream.tp != nil {
+			// init segments are not covered by checkSegments
+			stream.tp.progress = true
+		}
 		s.available <- nil
 		return true
 	} else if s.accessed.Add(maxSegmentWait).Before(now) {
 		err := fmt.Errorf("timed out waiting for segment file %s to be generated", s.file)
 		logger.Errorf("[transcode] %v", err)
+		if sm.live != nil {
+			err = errLiveEncoderUnavailable
+		}
 		s.available <- err
 		return true
 	}
@@ -843,7 +935,10 @@ func (sm *StreamManager) ensureTranscode(stream *runningStream, segment *waiting
 	segmentIdx := segment.idx
 	tp := stream.tp
 	if tp == nil {
-		sm.startTranscode(stream, segmentIdx, segment.available)
+		sm.startTranscode(stream, segmentIdx)
+		return true
+	} else if tp.cancelled {
+		// wait for the old process to exit
 		return true
 	} else if segmentIdx < tp.segment || tp.segment+maxSegmentGap < segmentIdx {
 		// only stop the transcode process here - it will be restarted only
@@ -855,22 +950,20 @@ func (sm *StreamManager) ensureTranscode(stream *runningStream, segment *waiting
 }
 
 // runs every monitorInterval
-func (sm *StreamManager) monitorStreams() {
+func (sm *StreamManager) monitorStreams(now time.Time) {
 	sm.streamsMutex.Lock()
 	defer sm.streamsMutex.Unlock()
 
-	now := time.Now()
-
 	for _, stream := range sm.runningStreams {
-		if stream.tp != nil {
-			stream.tp.checkSegments()
+		if stream.tp != nil && stream.tp.started {
+			stream.tp.checkSegments(false, false)
 		}
 
 		transcodeStarted := false
 		temp := stream.waitingSegments[:0]
 		for _, segment := range stream.waitingSegments {
 			remove := false
-			if segment.done.Load() || segment.checkAvailable(now) {
+			if segment.done.Load() || sm.checkAvailable(stream, segment, now) {
 				remove = true
 			} else if !transcodeStarted {
 				transcodeStarted = sm.ensureTranscode(stream, segment)
@@ -898,18 +991,24 @@ func (sm *StreamManager) removeTranscodeFiles(stream *runningStream) {
 // stopAndRemoveAll stops all current streams and removes all cache files
 func (sm *StreamManager) stopAndRemoveAll() {
 	sm.streamsMutex.Lock()
-	defer sm.streamsMutex.Unlock()
 
-	for _, stream := range sm.runningStreams {
-		for _, segment := range stream.waitingSegments {
-			if len(segment.available) == 0 {
-				segment.available <- context.Canceled
-			}
-		}
-		sm.stopTranscode(stream)
-		sm.removeTranscodeFiles(stream)
-	}
-
+	streams := sm.runningStreams
 	// ensure nothing else can use the map
 	sm.runningStreams = nil
+
+	for _, stream := range streams {
+		for _, segment := range stream.waitingSegments {
+			segment.available <- context.Canceled
+		}
+		stream.waitingSegments = nil
+		sm.stopTranscode(stream)
+	}
+
+	sm.streamsMutex.Unlock()
+
+	sm.transcodes.Wait()
+
+	for _, stream := range streams {
+		sm.removeTranscodeFiles(stream)
+	}
 }

@@ -87,6 +87,8 @@ const (
 	TranscodeOutputArgs     = "ffmpeg.transcode.output_args"
 	LiveTranscodeInputArgs  = "ffmpeg.live_transcode.input_args"
 	LiveTranscodeOutputArgs = "ffmpeg.live_transcode.output_args"
+	// LiveTranscodeFFMpegPath is the ffmpeg used for live transcodes instead of ffmpeg_path
+	LiveTranscodeFFMpegPath = "ffmpeg.live_transcode.ffmpeg_path"
 
 	ParallelTasks        = "parallel_tasks"
 	parallelTasksDefault = 1
@@ -1177,6 +1179,12 @@ func (i *Config) GetLiveTranscodeInputArgs() []string {
 
 func (i *Config) GetLiveTranscodeOutputArgs() []string {
 	return i.getStringSlice(LiveTranscodeOutputArgs)
+}
+
+// GetLiveTranscodeFFMpegPath returns the path of the dedicated ffmpeg for live transcodes,
+// or an empty string if they use the regular one.
+func (i *Config) GetLiveTranscodeFFMpegPath() string {
+	return i.getString(LiveTranscodeFFMpegPath)
 }
 
 func (i *Config) GetDrawFunscriptHeatmapRange() bool {

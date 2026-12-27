@@ -24,6 +24,8 @@ type StreamManager struct {
 	cacheDir string
 	encoder  *FFMpeg
 	ffprobe  *FFProbe
+	// live replaces encoder for all live transcodes. nil if not configured.
+	live *liveEncoder
 
 	config      StreamManagerConfig
 	lockManager *fsutil.ReadLockManager
@@ -31,18 +33,29 @@ type StreamManager struct {
 	context    context.Context
 	cancelFunc context.CancelFunc
 
+	// runningStreams is nil after shutdown
 	runningStreams map[string]*runningStream
 	streamsMutex   sync.Mutex
+	// transcodes counts the owners of segmented transcode processes.
+	// It is only added to with streamsMutex held and before shutdown.
+	transcodes sync.WaitGroup
 }
 
 type StreamManagerConfig interface {
 	GetMaxStreamingTranscodeSize() models.StreamingResolutionEnum
+	// GetLiveTranscodeFFMpegPath returns the absolute path of the ffmpeg to use for
+	// live transcodes, or empty to use the regular one. It is only read once.
+	GetLiveTranscodeFFMpegPath() string
 	GetLiveTranscodeInputArgs() []string
 	GetLiveTranscodeOutputArgs() []string
 	GetTranscodeHardwareAcceleration() bool
 }
 
 func NewStreamManager(cacheDir string, encoder *FFMpeg, ffprobe *FFProbe, config StreamManagerConfig, lockManager *fsutil.ReadLockManager) *StreamManager {
+	return newStreamManager(cacheDir, encoder, ffprobe, config, lockManager, defaultLiveEncoderTimeouts)
+}
+
+func newStreamManager(cacheDir string, encoder *FFMpeg, ffprobe *FFProbe, config StreamManagerConfig, lockManager *fsutil.ReadLockManager, liveTimeouts liveEncoderTimeouts) *StreamManager {
 	if cacheDir == "" {
 		logger.Warn("cache directory is not set. Live HLS/DASH transcoding will be disabled")
 	}
@@ -60,11 +73,15 @@ func NewStreamManager(cacheDir string, encoder *FFMpeg, ffprobe *FFProbe, config
 		runningStreams: make(map[string]*runningStream),
 	}
 
+	if path := config.GetLiveTranscodeFFMpegPath(); path != "" {
+		ret.live = newLiveEncoder(ctx, path, liveTimeouts)
+	}
+
 	go func() {
 		for {
 			select {
 			case <-time.After(monitorInterval):
-				ret.monitorStreams()
+				ret.monitorStreams(time.Now())
 			case <-ctx.Done():
 				return
 			}
@@ -78,6 +95,9 @@ func NewStreamManager(cacheDir string, encoder *FFMpeg, ffprobe *FFProbe, config
 func (sm *StreamManager) Shutdown() {
 	sm.cancelFunc()
 	sm.stopAndRemoveAll()
+	if sm.live != nil {
+		sm.live.wait()
+	}
 }
 
 type StreamRequestContext struct {

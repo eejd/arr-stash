@@ -148,10 +148,13 @@ func ResolveFFMpeg(path string, fallbackPath string) string {
 
 var version_re = regexp.MustCompile(`ffmpeg version n?((\d+)\.(\d+)(?:\.(\d+))?)`)
 
-func (f *FFMpeg) getVersion() error {
+func (f *FFMpeg) getVersion(ctx context.Context) error {
 	var args Args
 	args = append(args, "-version")
-	cmd := f.Command(context.Background(), args)
+	cmd := f.Command(ctx, args)
+	if ctx.Done() != nil {
+		cmd.WaitDelay = processWaitDelay
+	}
 
 	var stdout bytes.Buffer
 	cmd.Stdout = &stdout
@@ -228,7 +231,7 @@ func NewEncoder(ffmpegPath string) *FFMpeg {
 	ret := &FFMpeg{
 		ffmpeg: ffmpegPath,
 	}
-	if err := ret.getVersion(); err != nil {
+	if err := ret.getVersion(context.Background()); err != nil {
 		logger.Warnf("FFMpeg version not detected %v", err)
 	}
 

@@ -26,7 +26,7 @@ import (
 //   - nohw: hardware codecs are not supported
 //   - fullhw: full hardware transcodes are supported
 //   - hold-version, hold-codec, hold-trial, hold-live, hold-tail: calls block there while it exists
-//   - slow-trial, slow-live: calls take a while
+//   - slow-trial, slow-live, slow-header: calls take a while there
 //   - bad-exit, silent, partial, big: how a live transcode ends, and how much it writes
 const fakeFFMpeg = `#!/bin/sh
 dir=${0%/*}
@@ -52,8 +52,8 @@ start=0; prev=; ext=.ts
 for arg; do
 	case $prev in
 	-start_number) start=$arg;;
-	-chunk_start_index) start=$arg; ext=_v.webm;;
-	-header) echo init > "$arg";;
+	-chunk_start_index) start=$arg; ext=${out##*%d};;
+	-header) : > "$arg"; slow header; echo init > "$arg";;
 	esac
 	prev=$arg
 done
@@ -418,6 +418,15 @@ func TestStreamDASHInitDuringSlowStart(t *testing.T) {
 	assertBody(t, s.request(t.Context(), StreamTypeDASHVideo, "a", "init"), "init\n")
 	if calls := local.calls("webm_chunk"); len(calls) != 1 {
 		t.Errorf("the regular encoder started %d processes", len(calls))
+	}
+}
+
+// A remote encoder creates the file and writes to it in separate steps.
+func TestStreamDASHInitIsComplete(t *testing.T) {
+	for _, streamType := range []*StreamType{StreamTypeDASHVideo, StreamTypeDASHAudio} {
+		live := newFakeEncoder(t, "slow-header")
+		s := newTestStreams(t, live, testStreamConfig{live: live.path}, testTimeouts)
+		assertBody(t, s.request(t.Context(), streamType, "a", "init"), "init\n")
 	}
 }
 

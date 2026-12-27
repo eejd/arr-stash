@@ -870,7 +870,7 @@ func (sm *StreamManager) finishTranscode(stream *runningStream, tp *transcodePro
 	for _, segment := range stream.waitingSegments {
 		idx := segment.startIndex()
 		switch {
-		case segmentExists(segment.path):
+		case segment.exists():
 			segment.available <- nil
 		case !stopped && idx != tp.first && (success || tp.progress):
 			// A process that starts at this segment may still generate it. ffmpeg
@@ -936,7 +936,7 @@ func (sm *StreamManager) checkTranscode(stream *runningStream, now time.Time) {
 // checkAvailable resolves the segment if it exists or has been waited for too long.
 // assume lock is held
 func (sm *StreamManager) checkAvailable(stream *runningStream, s *waitingSegment, now time.Time) bool {
-	if segmentExists(s.path) {
+	if s.exists() {
 		if s.idx == -1 && stream.tp != nil && stream.tp.started && stream.tp.first == 0 {
 			// init segments are not covered by checkSegments
 			stream.tp.progress = true
@@ -955,6 +955,22 @@ func (sm *StreamManager) checkAvailable(stream *runningStream, s *waitingSegment
 		return true
 	}
 	return false
+}
+
+// exists returns true if the segment has been completely generated.
+func (s *waitingSegment) exists() bool {
+	if !segmentExists(s.path) {
+		return false
+	}
+	if s.idx != -1 {
+		return true
+	}
+
+	// The init segment has no temporary name, so it can be seen while it is still empty.
+	// It is complete once the process has started on the first segment.
+	first := s.segmentType.MakeFilename(0)
+	dir := filepath.Dir(s.path)
+	return segmentExists(filepath.Join(dir, "."+first)) || segmentExists(filepath.Join(dir, first))
 }
 
 // startIndex returns the segment that a transcode has to start at to generate this one.

@@ -872,11 +872,14 @@ func (sm *StreamManager) finishTranscode(stream *runningStream, tp *transcodePro
 		switch {
 		case segmentExists(segment.path):
 			segment.available <- nil
-		case success && idx < tp.first, !success && !stopped && tp.progress && idx != tp.first:
-			// a process that starts at this segment may still generate it
+		case !stopped && idx != tp.first && (success || tp.progress):
+			// A process that starts at this segment may still generate it. ffmpeg
+			// also reports success if it could not read the rest of the file.
 			waiting = append(waiting, segment)
 		default:
-			logger.Debugf("[transcode] segment file %s was not generated", segment.file)
+			if success {
+				logger.Warnf("[transcode] transcode ended without generating segment file %s", segment.file)
+			}
 			segment.available <- err
 		}
 	}

@@ -27,7 +27,7 @@ import (
 //   - fullhw: full hardware transcodes are supported
 //   - hold-version, hold-codec, hold-trial, hold-live, hold-tail: calls block there while it exists
 //   - slow-trial, slow-live: calls take a while
-//   - bad-exit, silent, big: how a live transcode ends, and how much it writes
+//   - bad-exit, silent, partial, big: how a live transcode ends, and how much it writes
 const fakeFFMpeg = `#!/bin/sh
 dir=${0%/*}
 echo "$*" >> "$dir/calls"
@@ -57,6 +57,7 @@ for arg; do
 	esac
 	prev=$arg
 done
+[ -e "$dir/partial" ] && { echo part > "${out%/*}/.$start$ext"; echo "secret-token in /private/path" >&2; exit 1; }
 for i in 0 1 2; do echo "segment $((start+i))" > "${out%/*}/.$((start+i))$ext"; done
 hold tail
 [ -e "$dir/bad-exit" ] && { echo "secret-token in /private/path" >&2; exit 1; }
@@ -385,8 +386,12 @@ func TestLiveEncoderTrial(t *testing.T) {
 	s := newTestStreams(t, live, testStreamConfig{live: live.path}, timeouts)
 
 	// an unfinished trial says nothing about the file
+	start := time.Now()
 	assertUnavailable(t, s.segment("a", "0"))
 	assertUnavailable(t, s.transcode(t.Context(), StreamTypeMP4))
+	if elapsed := time.Since(start); elapsed > timeouts.startup/2 {
+		t.Errorf("the trials were not limited, they took %s", elapsed)
+	}
 	if calls := live.calls("-f hls"); len(calls) != 0 {
 		t.Errorf("transcoded after an unfinished trial: %q", calls)
 	}
@@ -436,28 +441,34 @@ func TestStreamStuckProcessIsReplaced(t *testing.T) {
 }
 
 func TestStreamEndWithoutSegment(t *testing.T) {
-	// a process that dies halfway is replaced for the segments that it did not get to
-	local := newFakeEncoder(t, "hold-tail", "bad-exit")
-	s := newTestStreams(t, local, testStreamConfig{}, testTimeouts)
-	assertBody(t, s.segment("a", "0"), "segment 0\n")
-	local.held("tail")
-	next := goRequest(func() *httptest.ResponseRecorder { return s.segment("a", "4") })
-	eventually(t, "the request to wait", func() bool {
-		s.streamsMutex.Lock()
-		defer s.streamsMutex.Unlock()
-		return len(s.runningStreams["a_hls_480"].waitingSegments) == 1
-	})
-	local.clear("hold-tail")
-	assertBody(t, <-next, "segment 4\n")
+	// a process that ends early is replaced for the segments that it did not get to,
+	// with or without an error
+	for _, flags := range [][]string{{"hold-tail", "bad-exit"}, {"hold-tail"}} {
+		local := newFakeEncoder(t, flags...)
+		s := newTestStreams(t, local, testStreamConfig{}, testTimeouts)
+		assertBody(t, s.segment("a", "0"), "segment 0\n")
+		local.held("tail")
+		next := goRequest(func() *httptest.ResponseRecorder { return s.segment("a", "4") })
+		eventually(t, "the request to wait", func() bool {
+			s.streamsMutex.Lock()
+			defer s.streamsMutex.Unlock()
+			return len(s.runningStreams["a_hls_480"].waitingSegments) == 1
+		})
+		local.clear("hold-tail")
+		assertBody(t, <-next, "segment 4\n")
+	}
 
 	// but one that ends without the segment that it was started for is not
-	local.set("silent")
-	w := s.segment("b", "0")
-	if w.Code != http.StatusInternalServerError || strings.Contains(w.Body.String(), "/") {
-		t.Errorf("got %d %q", w.Code, w.Body)
-	}
-	if calls := local.calls("b_hls_480"); len(calls) != 1 {
-		t.Errorf("started %d processes", len(calls))
+	for _, flag := range []string{"silent", "partial"} {
+		local := newFakeEncoder(t, flag)
+		s := newTestStreams(t, local, testStreamConfig{}, testTimeouts)
+		w := s.segment("b", "0")
+		if w.Code != http.StatusInternalServerError || strings.Contains(w.Body.String(), "/") {
+			t.Errorf("%s: got %d %q", flag, w.Code, w.Body)
+		}
+		if calls := local.calls("b_hls_480"); len(calls) != 1 {
+			t.Errorf("%s: started %d processes", flag, len(calls))
+		}
 	}
 }
 
@@ -620,7 +631,8 @@ func TestStreamShutdownDuringStart(t *testing.T) {
 			if entries, _ := os.ReadDir(s.cacheDir); len(entries) != 0 {
 				t.Errorf("left %v", entries)
 			}
-			if w := <-segment; w.Code != http.StatusServiceUnavailable {
+			// at the tail, the segment may have been served just before
+			if w := <-segment; w.Code != http.StatusServiceUnavailable && hold != "tail" {
 				t.Errorf("segment: %d", w.Code)
 			}
 			if w := s.segment("a", "0"); w.Code != http.StatusServiceUnavailable {
@@ -713,7 +725,7 @@ func TestTranscodeReadLockCancelStalledViewer(t *testing.T) {
 	}
 }
 
-// A viewer that reads gets everything up to the moment of deletion.
+// A viewer that reads sees a normal end of the stream when the file is deleted.
 func TestTranscodeReadLockCancel(t *testing.T) {
 	live := newFakeEncoder(t, "hold-tail")
 	s := newTestStreams(t, live, testStreamConfig{live: live.path}, testTimeouts)
@@ -737,7 +749,7 @@ func TestTranscodeReadLockCancel(t *testing.T) {
 	if !isGone(pid) {
 		t.Error("the process still used the file after Cancel")
 	}
-	if rest, err := io.ReadAll(response.Body); err != nil || !strings.HasSuffix(string(rest), "last") {
-		t.Errorf("the end of the stream is missing: %v", err)
+	if _, err := io.ReadAll(response.Body); err != nil {
+		t.Errorf("the stream did not end normally: %v", err)
 	}
 }

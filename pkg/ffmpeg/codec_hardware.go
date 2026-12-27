@@ -77,6 +77,10 @@ func (f *FFMpeg) initHWSupport(ctx context.Context) {
 		VideoCodecVVP9,
 		VideoCodecM264,
 	} {
+		if ctx.Err() != nil {
+			break
+		}
+
 		var args Args
 		args = append(args, "-hide_banner")
 		args = args.LogLevel(LogLevelWarning)
@@ -144,9 +148,11 @@ func (f *FFMpeg) initHWSupport(ctx context.Context) {
 	f.hwCodecSupport = hwCodecSupport
 }
 
-func (f *FFMpeg) hwCanFullHWTranscode(ctx context.Context, codec VideoCodec, vf *models.VideoFile, reqHeight int) bool {
+// hwCanFullHWTranscode returns true if the file can be decoded, filtered and encoded in hardware.
+// Returns an error if ctx ended before that was known.
+func (f *FFMpeg) hwCanFullHWTranscode(ctx context.Context, codec VideoCodec, vf *models.VideoFile, reqHeight int) (bool, error) {
 	if codec == VideoCodecCopy {
-		return false
+		return false, nil
 	}
 
 	var args Args
@@ -165,11 +171,16 @@ func (f *FFMpeg) hwCanFullHWTranscode(ctx context.Context, codec VideoCodec, vf 
 	args = args.Output("-")
 
 	cmd := f.Command(ctx, args)
+	cmd.WaitDelay = processWaitDelay
 
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 
 	if err := cmd.Run(); err != nil {
+		if ctx.Err() != nil {
+			return false, ctx.Err()
+		}
+
 		errOutput := stderr.String()
 
 		if len(errOutput) == 0 {
@@ -177,10 +188,10 @@ func (f *FFMpeg) hwCanFullHWTranscode(ctx context.Context, codec VideoCodec, vf 
 		}
 
 		logger.Debugf("[InitHWSupport] Full hardware transcode for file %s not supported. Error output:\n%s", vf.Basename, errOutput)
-		return false
+		return false, nil
 	}
 
-	return true
+	return true, nil
 }
 
 // Prepend input for hardware encoding only

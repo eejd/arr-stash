@@ -3,6 +3,7 @@ package fsutil
 import (
 	"context"
 	"os/exec"
+	"slices"
 	"sync"
 	"time"
 )
@@ -16,6 +17,8 @@ type LockContext struct {
 	cancel context.CancelFunc
 
 	cmd *exec.Cmd
+	// finished is closed when nothing uses the file anymore. nil if unknown.
+	finished <-chan struct{}
 }
 
 func (c *LockContext) AttachCommand(cmd *exec.Cmd) {
@@ -44,6 +47,9 @@ func (c *LockContext) Cancel() {
 	}
 }
 
+// cancelWaitTime is how long Cancel waits for the users of a file to finish.
+const cancelWaitTime = 5 * time.Second
+
 // ReadLockManager manages read locks on file paths.
 type ReadLockManager struct {
 	readLocks map[string][]*LockContext
@@ -60,6 +66,13 @@ func NewReadLockManager() *ReadLockManager {
 // ReadLock adds a pending file read lock for fn to its storage, returning a context and cancel function.
 // Per standard WithCancel usage, cancel must be called when the lock is freed.
 func (m *ReadLockManager) ReadLock(ctx context.Context, fn string) *LockContext {
+	return m.ReadLockUntil(ctx, fn, nil)
+}
+
+// ReadLockUntil is like ReadLock, but Cancel also waits for finished to be closed.
+// The caller must close finished once it no longer uses the file, and must not do so
+// from anything that waits for Cancel to return.
+func (m *ReadLockManager) ReadLockUntil(ctx context.Context, fn string, finished <-chan struct{}) *LockContext {
 	retCtx, cancel := context.WithCancel(ctx)
 
 	// if Cancellable, call Cancel() when cancelled
@@ -78,8 +91,9 @@ func (m *ReadLockManager) ReadLock(ctx context.Context, fn string) *LockContext 
 	locks := m.readLocks[fn]
 
 	cc := &LockContext{
-		Context: retCtx,
-		cancel:  cancel,
+		Context:  retCtx,
+		cancel:   cancel,
+		finished: finished,
 	}
 	m.readLocks[fn] = append(locks, cc)
 
@@ -103,14 +117,28 @@ func (m *ReadLockManager) waitAndUnlock(fn string, cc *LockContext) {
 	}
 }
 
-// Cancel cancels all read lock contexts associated with fn.
+// Cancel cancels all read lock contexts associated with fn, and waits a few
+// seconds for those that report when they are finished.
 func (m *ReadLockManager) Cancel(fn string) {
 	m.mutex.RLock()
-	locks := m.readLocks[fn]
+	locks := slices.Clone(m.readLocks[fn])
 	m.mutex.RUnlock()
 
 	for _, l := range locks {
 		l.Cancel()
 		<-l.Done()
+	}
+
+	timeout := time.NewTimer(cancelWaitTime)
+	defer timeout.Stop()
+	for _, l := range locks {
+		if l.finished == nil {
+			continue
+		}
+		select {
+		case <-l.finished:
+		case <-timeout.C:
+			return
+		}
 	}
 }

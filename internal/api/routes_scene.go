@@ -135,7 +135,7 @@ func (rs sceneRoutes) StreamMKV(w http.ResponseWriter, r *http.Request) {
 func (rs sceneRoutes) streamTranscode(w http.ResponseWriter, r *http.Request, streamType ffmpeg.StreamFormat) {
 	scene := r.Context().Value(sceneKey).(*models.Scene)
 
-	streamManager := manager.GetInstance().StreamManager
+	streamManager := manager.GetInstance().GetStreamManager()
 	if streamManager == nil {
 		http.Error(w, "Live transcoding disabled", http.StatusServiceUnavailable)
 		return
@@ -176,7 +176,7 @@ func (rs sceneRoutes) StreamDASH(w http.ResponseWriter, r *http.Request) {
 func (rs sceneRoutes) streamManifest(w http.ResponseWriter, r *http.Request, streamType *ffmpeg.StreamType, logName string) {
 	scene := r.Context().Value(sceneKey).(*models.Scene)
 
-	streamManager := manager.GetInstance().StreamManager
+	streamManager := manager.GetInstance().GetStreamManager()
 	if streamManager == nil {
 		http.Error(w, "Live transcoding disabled", http.StatusServiceUnavailable)
 		return
@@ -212,7 +212,7 @@ func (rs sceneRoutes) StreamDASHAudioSegment(w http.ResponseWriter, r *http.Requ
 func (rs sceneRoutes) streamSegment(w http.ResponseWriter, r *http.Request, streamType *ffmpeg.StreamType) {
 	scene := r.Context().Value(sceneKey).(*models.Scene)
 
-	streamManager := manager.GetInstance().StreamManager
+	streamManager := manager.GetInstance().GetStreamManager()
 	if streamManager == nil {
 		http.Error(w, "Live transcoding disabled", http.StatusServiceUnavailable)
 		return

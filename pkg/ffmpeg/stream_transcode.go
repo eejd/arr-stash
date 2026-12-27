@@ -1,18 +1,25 @@
 package ffmpeg
 
 import (
+	"bufio"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
-	"os/exec"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/stashapp/stash/pkg/fsutil"
 	"github.com/stashapp/stash/pkg/logger"
 	"github.com/stashapp/stash/pkg/models"
 )
+
+// processExitTime is how long a process may keep running after it closed its output.
+const processExitTime = 5 * time.Second
+
+var errNoTranscodeOutput = errors.New("transcode process produced no output")
 
 type StreamFormat struct {
 	MimeType string
@@ -149,7 +156,14 @@ type TranscodeOptions struct {
 	StartTime  float64
 }
 
-func (o TranscodeOptions) FileGetCodec(sm *StreamManager, maxTranscodeSize int) (codec VideoCodec) {
+func (o TranscodeOptions) maxTranscodeSize(sm *StreamManager) int {
+	if o.Resolution != "" {
+		return models.StreamingResolutionEnum(o.Resolution).GetMaxResolution()
+	}
+	return sm.config.GetMaxStreamingTranscodeSize().GetMaxResolution()
+}
+
+func (o TranscodeOptions) FileGetCodec(sm *StreamManager, encoder *FFMpeg, maxTranscodeSize int) (codec VideoCodec) {
 	needsResize := false
 
 	if maxTranscodeSize != 0 {
@@ -166,7 +180,7 @@ func (o TranscodeOptions) FileGetCodec(sm *StreamManager, maxTranscodeSize int) 
 			return VideoCodecCopy
 		}
 		codec = VideoCodecLibX264
-		if hwcodec := sm.encoder.hwCodecMP4Compatible(); hwcodec != nil && sm.config.GetTranscodeHardwareAcceleration() {
+		if hwcodec := encoder.hwCodecMP4Compatible(); hwcodec != nil && sm.config.GetTranscodeHardwareAcceleration() {
 			codec = *hwcodec
 		}
 	case MimeWebmVideo:
@@ -174,7 +188,7 @@ func (o TranscodeOptions) FileGetCodec(sm *StreamManager, maxTranscodeSize int) 
 			return VideoCodecCopy
 		}
 		codec = VideoCodecVP9
-		if hwcodec := sm.encoder.hwCodecWEBMCompatible(); hwcodec != nil && sm.config.GetTranscodeHardwareAcceleration() {
+		if hwcodec := encoder.hwCodecWEBMCompatible(); hwcodec != nil && sm.config.GetTranscodeHardwareAcceleration() {
 			codec = *hwcodec
 		}
 	case MimeMkvVideo:
@@ -184,21 +198,21 @@ func (o TranscodeOptions) FileGetCodec(sm *StreamManager, maxTranscodeSize int) 
 	return codec
 }
 
-func (o TranscodeOptions) makeStreamArgs(sm *StreamManager) Args {
-	maxTranscodeSize := sm.config.GetMaxStreamingTranscodeSize().GetMaxResolution()
-	if o.Resolution != "" {
-		maxTranscodeSize = models.StreamingResolutionEnum(o.Resolution).GetMaxResolution()
-	}
+func (o TranscodeOptions) makeStreamArgs(ctx context.Context, sm *StreamManager, encoder *FFMpeg) (Args, error) {
+	maxTranscodeSize := o.maxTranscodeSize(sm)
 	extraInputArgs := sm.config.GetLiveTranscodeInputArgs()
 	extraOutputArgs := sm.config.GetLiveTranscodeOutputArgs()
 
 	args := Args{"-hide_banner"}
 	args = args.LogLevel(LogLevelError)
 
-	codec := o.FileGetCodec(sm, maxTranscodeSize)
+	codec := o.FileGetCodec(sm, encoder, maxTranscodeSize)
 
-	fullhw := sm.config.GetTranscodeHardwareAcceleration() && sm.encoder.hwCanFullHWTranscode(sm.context, codec, o.VideoFile, maxTranscodeSize)
-	args = sm.encoder.hwDeviceInit(args, codec, fullhw)
+	fullhw, err := sm.canFullHWTranscode(ctx, encoder, codec, o.VideoFile, maxTranscodeSize)
+	if err != nil {
+		return nil, err
+	}
+	args = encoder.hwDeviceInit(args, codec, fullhw)
 	args = append(args, extraInputArgs...)
 
 	if o.StartTime != 0 {
@@ -213,7 +227,7 @@ func (o TranscodeOptions) makeStreamArgs(sm *StreamManager) Args {
 
 	videoOnly := ProbeAudioCodec(o.VideoFile.AudioCodec) == MissingUnsupported
 
-	videoFilter := sm.encoder.hwMaxResFilter(codec, o.VideoFile, maxTranscodeSize, fullhw)
+	videoFilter := encoder.hwMaxResFilter(codec, o.VideoFile, maxTranscodeSize, fullhw)
 
 	args = append(args, o.StreamType.Args(codec, videoFilter, videoOnly)...)
 
@@ -221,91 +235,143 @@ func (o TranscodeOptions) makeStreamArgs(sm *StreamManager) Args {
 
 	args = args.Output("pipe:")
 
-	return args
+	return args, nil
 }
 
 func (sm *StreamManager) ServeTranscode(w http.ResponseWriter, r *http.Request, options TranscodeOptions) {
-	streamRequestCtx := NewStreamRequestContext(w, r)
-	lockCtx := sm.lockManager.ReadLock(streamRequestCtx, options.VideoFile.Path)
+	ctx, cancel := context.WithCancel(r.Context())
+	defer cancel()
+	stop := context.AfterFunc(sm.context, cancel)
+	defer stop()
 
-	// hijacking and closing the connection here causes video playback to hang in Chrome
-	// due to ERR_INCOMPLETE_CHUNKED_ENCODING
-	// We trust that the request context will be closed, so we don't need to call Cancel on the returned context here.
+	finished := make(chan struct{})
+	defer close(finished)
+	lockCtx := sm.lockManager.ReadLockUntil(ctx, options.VideoFile.Path, finished)
+	defer lockCtx.Cancel()
 
-	handler, err := sm.getTranscodeStream(lockCtx, options)
+	err := sm.streamTranscode(lockCtx, w, options)
 
-	if err != nil {
-		// don't log context canceled errors
-		if !errors.Is(err, context.Canceled) {
-			logger.Errorf("[transcode] error transcoding video file: %v", err)
+	switch {
+	case err == nil:
+	case lockCtx.Err() != nil:
+		// the viewer is gone, or the file or stream manager is about to be
+		if r.Context().Err() == nil {
+			http.Error(w, "live transcoding stopped", http.StatusServiceUnavailable)
 		}
-		w.WriteHeader(http.StatusBadRequest)
-		if _, err := w.Write([]byte(err.Error())); err != nil {
-			logger.Warnf("[transcode] error writing response: %v", err)
-		}
-		return
+	case sm.live != nil:
+		logger.Errorf("[transcode] error transcoding video file: %v", err)
+		http.Error(w, errLiveEncoderUnavailable.Error(), http.StatusServiceUnavailable)
+	case errors.Is(err, errNoTranscodeOutput):
+		// already logged with details
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+	default:
+		logger.Errorf("[transcode] error transcoding video file: %v", err)
+		http.Error(w, err.Error(), http.StatusBadRequest)
 	}
-
-	handler(w, r)
 }
 
-func (sm *StreamManager) getTranscodeStream(ctx *fsutil.LockContext, options TranscodeOptions) (http.HandlerFunc, error) {
-	args := options.makeStreamArgs(sm)
-	cmd := sm.encoder.Command(ctx, args)
+// streamTranscode transcodes a file into w. It returns after the transcode process has ended.
+// Returns an error only if nothing has been written to w.
+func (sm *StreamManager) streamTranscode(lockCtx *fsutil.LockContext, w http.ResponseWriter, options TranscodeOptions) error {
+	ctx, cancel := context.WithCancel(lockCtx)
+	defer cancel()
+
+	// only limits the time until the first byte
+	var startup *time.Timer
+	if sm.live != nil {
+		startup = time.AfterFunc(sm.live.timeouts.startup, cancel)
+		defer startup.Stop()
+	}
+
+	encoder, err := sm.selectEncoder(ctx, func(encoder *FFMpeg) VideoCodec {
+		return options.FileGetCodec(sm, encoder, options.maxTranscodeSize(sm))
+	})
+	if err != nil {
+		return err
+	}
+
+	args, err := options.makeStreamArgs(ctx, sm, encoder)
+	if err != nil {
+		return err
+	}
+
+	cmd := encoder.Command(ctx, args)
+	cmd.WaitDelay = processWaitDelay
+	var messages diagnostics
+	cmd.Stderr = &messages
 
 	stdout, err := cmd.StdoutPipe()
-	if nil != err {
-		logger.Errorf("[transcode] ffmpeg stdout not available: %v", err)
-		return nil, err
+	if err != nil {
+		return err
 	}
 
-	stderr, err := cmd.StderrPipe()
-	if nil != err {
-		logger.Errorf("[transcode] ffmpeg stderr not available: %v", err)
-		return nil, err
+	if err := cmd.Start(); err != nil {
+		return err
 	}
 
-	if err = cmd.Start(); err != nil {
-		return nil, err
+	// a killed process can leave others behind that keep its output open
+	stopClosing := context.AfterFunc(ctx, func() { stdout.Close() })
+	defer stopClosing()
+
+	output := bufio.NewReaderSize(stdout, 32*1024)
+	_, readErr := output.Peek(1)
+	started := readErr == nil
+	if started && startup != nil && !startup.Stop() {
+		// timed out just now, so the process is being killed
+		started = false
+		readErr = context.DeadlineExceeded
 	}
-	ctx.AttachCommand(cmd)
 
-	// stderr must be consumed or the process deadlocks
-	go func() {
-		errStr, _ := io.ReadAll(stderr)
+	if started {
+		readErr = copyTranscode(ctx, w, output, options.StreamType.MimeType)
+	}
 
-		errCmd := cmd.Wait()
+	if readErr == nil || errors.Is(readErr, io.EOF) {
+		// the process should be about to exit
+		exit := time.AfterFunc(processExitTime, cancel)
+		defer exit.Stop()
+	} else {
+		cancel()
+	}
 
-		var err error
+	err = cmd.Wait()
 
-		e := string(errStr)
-		if e != "" {
+	// don't log errors caused by the viewer leaving
+	if lockCtx.Err() == nil && (readErr == nil || errors.Is(readErr, io.EOF)) {
+		if e := messages.String(); e != "" {
 			err = errors.New(e)
-		} else {
-			err = errCmd
 		}
-
-		// ignore ExitErrors, the process is always forcibly killed
-		var exitError *exec.ExitError
-		if err != nil && !errors.As(err, &exitError) {
+		if err != nil {
 			logger.Errorf("[transcode] ffmpeg error when running command <%s>: %v", strings.Join(cmd.Args, " "), err)
 		}
-	}()
-
-	mimeType := options.StreamType.MimeType
-	handler := func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Cache-Control", "no-store")
-		w.Header().Set("Content-Type", mimeType)
-		w.WriteHeader(http.StatusOK)
-
-		// process killing should be handled by command context
-
-		_, err := io.Copy(w, stdout)
-		if err != nil && !errors.Is(err, syscall.EPIPE) && !errors.Is(err, syscall.ECONNRESET) {
-			logger.Errorf("[transcode] error serving transcoded video file: %v", err)
-		}
-
-		w.(http.Flusher).Flush()
 	}
-	return handler, nil
+
+	if !started {
+		return fmt.Errorf("%w: %w", errNoTranscodeOutput, readErr)
+	}
+	return nil
+}
+
+// copyTranscode writes the response for a transcode that has started.
+func copyTranscode(ctx context.Context, w http.ResponseWriter, output io.Reader, mimeType string) error {
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Content-Type", mimeType)
+	w.WriteHeader(http.StatusOK)
+
+	// A paused viewer doesn't read, which blocks the write below. Give it a moment to
+	// take the end of the stream when the transcode is stopped, then drop it.
+	stop := context.AfterFunc(ctx, func() {
+		_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(time.Second))
+	})
+	defer stop()
+
+	_, err := io.Copy(w, output)
+	if err != nil && ctx.Err() == nil && !errors.Is(err, syscall.EPIPE) && !errors.Is(err, syscall.ECONNRESET) {
+		logger.Errorf("[transcode] error serving transcoded video file: %v", err)
+	}
+
+	if flusher, ok := w.(http.Flusher); ok {
+		flusher.Flush()
+	}
+	return err
 }

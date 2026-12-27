@@ -453,6 +453,30 @@ func TestStreamDistantRequestsTakeTurns(t *testing.T) {
 	}
 }
 
+func TestStreamFullBufferKeepsWaitedForProcess(t *testing.T) {
+	local := newFakeEncoder(t, "slow-live")
+	s := newTestStreams(t, local, testStreamConfig{}, testTimeouts)
+	s.video.Duration = 200
+	dir := filepath.Join(s.cacheDir, "a_hls_480")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 2 * maxSegmentBuffer {
+		if err := os.WriteFile(filepath.Join(dir, fmt.Sprintf("%d.ts", 40+i)), []byte("cached"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	first := goRequest(func() *httptest.ResponseRecorder { return s.segment("a", "0") })
+	for len(first) == 0 {
+		assertBody(t, s.segment("a", "41"), "cached")
+	}
+	assertBody(t, <-first, "segment 0\n")
+	if calls := local.calls("-f hls"); len(calls) != 1 {
+		t.Errorf("started %d processes", len(calls))
+	}
+}
+
 func TestStreamStuckProcessIsReplaced(t *testing.T) {
 	live := newFakeEncoder(t, "hold-tail")
 	s := newTestStreams(t, live, testStreamConfig{live: live.path}, testTimeouts)

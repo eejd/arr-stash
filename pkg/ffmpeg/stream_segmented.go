@@ -911,8 +911,9 @@ func (sm *StreamManager) checkTranscode(stream *runningStream, now time.Time) {
 		return
 	}
 
-	if stream.tp != nil {
-		if sm.live != nil && !stream.tp.progress && len(stream.waitingSegments) == 0 {
+	// a full buffer somewhere else is no reason to stop a process that is waited for
+	if stream.tp != nil && len(stream.waitingSegments) == 0 {
+		if sm.live != nil && !stream.tp.progress {
 			// don't let the next request wait for an encoder that may be stuck
 			logger.Debugf("[transcode] stopping transcode for %s, nothing is waiting for it to start", stream.dir)
 			sm.stopTranscode(stream)

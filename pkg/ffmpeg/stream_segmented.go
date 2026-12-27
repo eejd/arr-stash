@@ -1010,12 +1010,16 @@ func (sm *StreamManager) monitorStreams(now time.Time) {
 		}
 
 		transcodeStarted := false
+		oldest := true
 		temp := stream.waitingSegments[:0]
 		for _, segment := range stream.waitingSegments {
 			remove := false
 			if segment.done.Load() || sm.checkAvailable(stream, segment, now) {
 				remove = true
-			} else if !transcodeStarted {
+			} else if oldest {
+				// Only the oldest request decides where to transcode. Otherwise, requests for
+				// distant segments would stop each other's process before it generates anything.
+				oldest = false
 				transcodeStarted = sm.ensureTranscode(stream, segment)
 			}
 			if !remove {

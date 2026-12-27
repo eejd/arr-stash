@@ -430,6 +430,29 @@ func TestStreamDASHInitIsComplete(t *testing.T) {
 	}
 }
 
+// Players that resume a DASH stream request the init segment along with a later one.
+func TestStreamDistantRequestsTakeTurns(t *testing.T) {
+	for _, config := range []testStreamConfig{{}, {live: "live"}} {
+		encoder := newFakeEncoder(t, "slow-header", "slow-live")
+		if config.live != "" {
+			config.live = encoder.path
+		}
+		s := newTestStreams(t, encoder, config, testTimeouts)
+
+		init := goRequest(func() *httptest.ResponseRecorder { return s.request(t.Context(), StreamTypeDASHVideo, "a", "init") })
+		later := goRequest(func() *httptest.ResponseRecorder { return s.request(t.Context(), StreamTypeDASHVideo, "a", "20") })
+		first := goRequest(func() *httptest.ResponseRecorder { return s.segment("b", "0") })
+		other := goRequest(func() *httptest.ResponseRecorder { return s.segment("b", "20") })
+		assertBody(t, <-init, "init\n")
+		assertBody(t, <-later, "segment 20\n")
+		assertBody(t, <-first, "segment 0\n")
+		assertBody(t, <-other, "segment 20\n")
+		if calls := encoder.calls("cache"); len(calls) > 4 {
+			t.Errorf("started %d processes for 4 requests", len(calls))
+		}
+	}
+}
+
 func TestStreamStuckProcessIsReplaced(t *testing.T) {
 	live := newFakeEncoder(t, "hold-tail")
 	s := newTestStreams(t, live, testStreamConfig{live: live.path}, testTimeouts)

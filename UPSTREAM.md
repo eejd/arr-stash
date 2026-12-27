@@ -15,3 +15,4 @@ Primary upstream: `stashapp/stash` (GitHub fork parent). Secondary upstreams tra
 
 | Change | Branch | Source | Upstream PR |
 |---|---|---|---|
+| Dedicated FFmpeg for live transcoding (`ffmpeg.live_transcode.ffmpeg_path`) | `feature/live-encoder-2` | Ours, eejd/arr-stash#3 @ `742e444762` | Not submitted |
